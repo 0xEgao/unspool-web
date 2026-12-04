@@ -3,8 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "npm run build:web",
+    "protocol:build": "node scripts/build-protocol.mjs",
+    "dev": "npm run protocol:build && vite",
+    "build": "npm run protocol:build && npm run build:web",
     "build:web": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "playwright test"
