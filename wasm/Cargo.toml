@@ -1,0 +1,20 @@
+[package]
+name = "unspool-web-protocol"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+unspool-proto = { git = "https://github.com/AnythingHQ/unspool-core.git", rev = "8ddbb279576e28ae87e51e6096a5bfffe42fa193" }
+wasm-bindgen = "=0.2.129"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+
+[profile.release]
+lto = true
+opt-level = "s"
+strip = "debuginfo"
