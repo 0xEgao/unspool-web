@@ -109,3 +109,42 @@ async function encryptLocal(secret: Uint8Array): Promise<Vault> {
     return { key, iv, data };
   } finally { plaintext.fill(0); }
 }
+
+export async function storeRoot(secret: Uint8Array) {
+  await set('root', await encryptLocal(secret));
+}
+
+export async function hasRoot() {
+  return Boolean(await get<Vault>('root'));
+}
+
+export async function rootSecret(create = true): Promise<Uint8Array> {
+  const saved = await get<Vault>('root');
+  if (saved) return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: saved.iv }, saved.key, saved.data));
+  if (!create) throw new Error('Create or recover your Unspool identity first.');
+  const core = await loadProtocol();
+  const secret = new Uint8Array(32);
+  do { crypto.getRandomValues(secret); } while (!core.nostrPublicKey(secret));
+  try {
+    await storeRoot(secret);
+    return secret;
+  } catch (error) {
+    secret.fill(0);
+    throw error;
+  }
+}
+
+export async function rootPublicKey(secret: Uint8Array): Promise<string> {
+  const key = (await loadProtocol()).nostrPublicKey(secret);
+  if (!key) throw new Error('Invalid Unspool identity key.');
+  return key;
+}
+
+export async function rootApi<T>(path: string, data: object, secret: Uint8Array): Promise<T> {
+  const [core, { nonce }] = await Promise.all([loadProtocol(), api<{ nonce: string }>('/auth/challenge', {})]);
+  const body = JSON.stringify({ ...data, nonce });
+  const authorization = core.nostrAuthorization(secret, crypto.getRandomValues(new Uint8Array(32)),
+    location.origin + '/v1' + path, encoder.encode(body), Math.floor(Date.now() / 1000));
+  if (!authorization) throw new Error('Could not sign the Unspool account request.');
+  return api(path, body, authorization);
+}
