@@ -164,6 +164,251 @@ async function checkReceipt(receipt: Receipt, pair: Pair, batch: string, entry: 
     data.sourceDigest === entry.digest && data.savedDigest === entry.digest;
 }
 
+function validateEntry(entry: Entry): boolean {
+  return entry && isHex(entry.id, 16) && typeof entry.name === 'string' && entry.name.length <= 255 &&
+    Number.isSafeInteger(entry.size) && entry.size >= 0 && entry.size <= MAX_SIZE &&
+    Number.isSafeInteger(entry.modified) && isHex(entry.digest, 32) && Array.isArray(entry.hashes) &&
+    entry.hashes.length === Math.ceil(entry.size / SEGMENT) && entry.hashes.every(item => isHex(item, 32));
+}
+
+async function existingFile(directory: FileSystemDirectoryHandle, name: string) {
+  try { return await directory.getFileHandle(name); }
+  catch (error) {
+    if (error instanceof DOMException && error.name === 'NotFoundError') return;
+    throw error;
+  }
+}
+
+function safeName(name: string) {
+  const clean = name.normalize('NFC').replace(/[\/\\:*?"<>|\x00-\x1f\x7f]/g, '_').replace(/^\.+|[ .]+$/g, '');
+  const extension = clean.match(/\.[a-z0-9]{1,12}$/i)?.[0] ?? '';
+  const stem = extension ? clean.slice(0, -extension.length) : clean;
+  return (Array.from(stem).slice(0, 46).join('') || 'media') + extension;
+}
+
+async function write(handle: FileSystemFileHandle, data: string) {
+  const writer = await handle.createWritable();
+  try { await writer.write(data); await writer.close(); }
+  catch (error) { await writer.abort().catch(() => {}); throw error; }
+}
+
+interface Destination { archive: FileSystemDirectoryHandle; files: FileSystemDirectoryHandle; work: FileSystemDirectoryHandle; receipts: FileSystemDirectoryHandle }
+interface Active {
+  batch: string; entry: Entry; target: Destination; index: number; offset: number;
+  writer?: FileSystemWritableFileStream;
+}
+
+export function accept(
+  channel: RTCDataChannel, device: Device, pair: Pair, root: FileSystemDirectoryHandle,
+  allowed: () => boolean, status: (text: string) => void,
+) {
+  let active: Active | undefined;
+  let closed = false;
+  let queue = Promise.resolve();
+  let queued = 0;
+  let manifestBuffer = '';
+  const guard = () => {
+    if (closed || !allowed() || channel.readyState !== 'open') throw new Error('Transfer paused');
+  };
+  const reply = (value: Reply) => { guard(); channel.send(JSON.stringify(value)); };
+  const abort = () => {
+    closed = true;
+    void queue.finally(() => active?.writer?.abort().catch(() => {}));
+  };
+  channel.addEventListener('close', abort, { once: true });
+  channel.addEventListener('message', ({ data }) => {
+    if (closed) return;
+    if (++queued > 96) { channel.close(); abort(); return; }
+    queue = queue.then(async () => {
+      guard();
+      if (typeof data !== 'string') {
+        if (manifestBuffer) throw new Error('Incomplete archive manifest');
+        await frame(data);
+        return;
+      }
+      if (data.length > 4005 || active) throw new Error('Invalid archive manifest frame');
+      if (data.startsWith('part:')) {
+        manifestBuffer += data.slice(5);
+        if (manifestBuffer.length > MAX_CONTROL) throw new Error('Archive manifest is too large');
+      } else if (data.startsWith('end:')) {
+        const raw = manifestBuffer + data.slice(4);
+        manifestBuffer = '';
+        await manifest(raw);
+      } else {
+        throw new Error('Invalid archive manifest frame');
+      }
+    }).catch(async error => {
+      if (!closed && channel.readyState === 'open') {
+        const message = error?.name === 'QuotaExceededError' ? 'The Mac archive drive is full.' :
+          error?.name === 'NotAllowedError' ? 'The Mac lost access to the archive folder.' :
+          String(error.message || 'The Mac could not verify the file.').slice(0, 200);
+        status(message);
+        channel.send(JSON.stringify({ type: 'error', message }));
+      }
+      closed = true;
+      await active?.writer?.abort().catch(() => {});
+      if (channel.readyState === 'open') setTimeout(() => channel.close(), 250);
+    }).finally(() => { queued--; });
+  });
+
+  async function manifest(raw: string) {
+    if (active || raw.length > MAX_CONTROL) throw new Error('Invalid archive manifest');
+    const message = JSON.parse(raw);
+    if (message.type !== 'file' || message.v !== 1 || !isHex(message.batch, 16) || !validateEntry(message.entry)) {
+      throw new Error('Invalid archive manifest');
+    }
+    const { batch, entry } = message as { batch: string; entry: Entry };
+    const archive = await root.getDirectoryHandle(`Archive-${pair.id}-${batch}`, { create: true });
+    const files = await archive.getDirectoryHandle('files', { create: true });
+    const workRoot = await archive.getDirectoryHandle('.partial', { create: true });
+    const work = await workRoot.getDirectoryHandle(entry.id, { create: true });
+    const receipts = await archive.getDirectoryHandle('receipts', { create: true });
+    const previous = await existingFile(work, 'manifest.json');
+    if (previous) {
+      const saved = JSON.parse(await (await previous.getFile()).text()) as Entry;
+      if (saved.digest !== entry.digest || saved.size !== entry.size || saved.name !== entry.name ||
+        saved.hashes.join() !== entry.hashes.join()) throw new Error('Resume requires the original selected file');
+    } else {
+      await write(await work.getFileHandle('manifest.json', { create: true }), JSON.stringify(entry));
+    }
+    active = { batch, entry, target: { archive, files, work, receipts }, index: -1, offset: 0 };
+    status(`Receiving ${entry.name}`);
+    await advance(active);
+  }
+
+  async function advance(item: Active) {
+    const { entry, target } = item;
+    const stored = await existingFile(target.receipts, entry.id + '.json');
+    if (stored) {
+      let record: { receipt: Receipt } | undefined;
+      try { record = JSON.parse(await (await stored.getFile()).text()); } catch { /* An interrupted commit is reconciled from the file. */ }
+      if (record && await checkReceipt(record.receipt, pair, item.batch, entry, device.publicKey)) {
+        const name = receiptDetails(record.receipt).path.split('/').at(-1)!;
+        const handle = await existingFile(target.files, name);
+        if (handle && (await fingerprint(await handle.getFile())).digest === entry.digest) {
+          await complete(item, record.receipt);
+          return;
+        }
+        throw new Error('The previously verified Mac copy is missing or changed.');
+      }
+    }
+    for (++item.index; item.index < entry.hashes.length; item.index++) {
+      guard();
+      const name = `part-${item.index}`;
+      const head = await existingFile(target.work, name);
+      if (head) {
+        const file = await head.getFile();
+        const size = Math.min(SEGMENT, entry.size - item.index * SEGMENT);
+        if (file.size === size && (await fingerprint(file)).digest === entry.hashes[item.index]) continue;
+      }
+      const part = head ?? await target.work.getFileHandle(name, { create: true });
+      item.writer = await part.createWritable();
+      item.offset = item.index * SEGMENT;
+      reply({ type: 'segment', index: item.index });
+      return;
+    }
+    await assemble(item);
+  }
+
+  async function frame(data: unknown) {
+    if (!active?.writer || !(data instanceof ArrayBuffer) || data.byteLength <= 8 || data.byteLength > FRAME) {
+      throw new Error('Invalid file frame');
+    }
+    const item = active;
+    const writer = active.writer;
+    const offset = Number(new DataView(data).getBigUint64(0));
+    const bytes = new Uint8Array(data, 8);
+    const begin = item.index * SEGMENT;
+    const end = Math.min(begin + SEGMENT, item.entry.size);
+    const creditEnd = Math.min(end, begin + (Math.floor((item.offset - begin) / WINDOW) + 1) * WINDOW);
+    if (offset !== item.offset || offset + bytes.length > creditEnd) throw new Error('Invalid file offset');
+    await writer.write(bytes);
+    item.offset += bytes.length;
+    if (item.offset === end) {
+      await writer.close();
+      item.writer = undefined;
+      const part = await item.target.work.getFileHandle(`part-${item.index}`);
+      if ((await fingerprint(await part.getFile())).digest !== item.entry.hashes[item.index]) {
+        throw new Error('A segment failed verification. Retry to resend it.');
+      }
+      await advance(item);
+    } else if ((item.offset - begin) % WINDOW === 0) {
+      reply({ type: 'credit', offset: item.offset });
+    }
+  }
+
+  async function assemble(item: Active) {
+    const { entry, target, batch } = item;
+    status(`Verifying ${entry.name} on this Mac…`);
+    const fileName = `${entry.id.slice(0, 12)}-${safeName(entry.name)}`;
+    let suffix = 0;
+    let name = fileName;
+    let output = await existingFile(target.files, name);
+    while (output) {
+      guard();
+      const prior = await output.getFile();
+      if (prior.size === entry.size && (await fingerprint(prior)).digest === entry.digest) break;
+      name = `${++suffix}-${fileName}`;
+      output = await existingFile(target.files, name);
+    }
+    if (!output) {
+      output = await target.files.getFileHandle(name, { create: true });
+      const writer = await output.createWritable();
+      try {
+        for (let index = 0; index < entry.hashes.length; index++) {
+          guard();
+          const part = await (await target.work.getFileHandle(`part-${index}`)).getFile();
+          for await (const chunk of streamChunks(part)) {
+            guard();
+            await writer.write(chunk);
+          }
+        }
+        await writer.close();
+      } catch (error) {
+        await writer.abort().catch(() => {});
+        throw error;
+      }
+    }
+    const saved = await output.getFile();
+    const { digest } = await fingerprint(saved);
+    if (saved.size !== entry.size || digest !== entry.digest) throw new Error('The saved Mac file failed verification');
+    const payload = JSON.stringify({
+      v: 1, pair: pair.id, batch, entry: entry.id, receiver: device.id,
+      path: `${target.archive.name}/files/${name}`, sourceDigest: entry.digest, savedDigest: digest,
+      size: saved.size, time: new Date().toISOString(),
+    } satisfies ReceiptData);
+    const receipt = { payload, signature: await sign(device, 'unspool receipt v1\n' + payload) };
+    await write(await target.receipts.getFileHandle(entry.id + '.json', { create: true }), JSON.stringify({
+      receipt, selection: { name: entry.name, modified: entry.modified }, pair: pair.record,
+    }, null, 2));
+    await complete(item, receipt);
+  }
+
+  async function complete(item: Active, receipt: Receipt) {
+    // The receipt is on disk even if the sender closes before receiving it.
+    for (let index = 0; index < item.entry.hashes.length; index++) {
+      await item.target.work.removeEntry(`part-${index}`).catch(() => {});
+    }
+    active = undefined;
+    status(`Verified ${item.entry.name}`);
+    reply({ type: 'receipt', receipt });
+  }
+}
+
+async function* streamChunks(file: Blob) {
+  const reader = file.stream().getReader();
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      yield value;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
 export const pending = (pair: string) => get<Batch>(`batch:${pair}`);
 export const saveBatch = (pair: string, batch: Batch | undefined) => batch ? set(`batch:${pair}`, batch) : del(`batch:${pair}`);
 
