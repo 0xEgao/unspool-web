@@ -148,3 +148,40 @@ export async function rootApi<T>(path: string, data: object, secret: Uint8Array)
   if (!authorization) throw new Error('Could not sign the Unspool account request.');
   return api(path, body, authorization);
 }
+
+export interface Slot { id: string; mac: string; capability: string; expires: number }
+export interface Transcript {
+  version: number; id: string; root: string; mac: string; phone: string;
+  mac_key: string; phone_key: string; mac_agree: string; phone_agree: string; capability_hash: string; expires: number;
+}
+export interface PairRecord {
+  id: string; mac: string; phone: string | null; root: string | null; expires: number;
+  transcript: string | null; mac_signature: string | null; phone_signature: string | null; active: boolean;
+}
+export interface Pair { id: string; mac: string; phone: string; peerKey: string; record: PairRecord }
+
+export function usesLegacyPairing(record: PairRecord) {
+  try { return JSON.parse(record.transcript ?? 'null')?.version === 1; }
+  catch { return false; }
+}
+
+export async function inspect(record: PairRecord, device: Device): Promise<Transcript> {
+  const core = await loadProtocol();
+  const decoded = record.transcript && core.decodePairing(record.transcript, device.id, device.agreementKey);
+  const details = decoded ? JSON.parse(decoded) as Transcript : undefined;
+  if (!details || details.id !== record.id || details.mac !== record.mac ||
+    details.phone !== record.phone || details.root !== record.root || details.expires !== record.expires) {
+    throw new Error('Pairing details did not match.');
+  }
+  return details;
+}
+
+export async function remember(record: PairRecord, device: Device): Promise<Pair> {
+  const t = await inspect(record, device);
+  const localApproval = await get<string>(`approved:${record.id}`);
+  const message = (await loadProtocol()).pairMessage(record.transcript!);
+  if (!record.active || localApproval !== hash(message) ||
+    !await verify(t.mac_key, message, record.mac_signature) ||
+    !await verify(t.phone_key, message, record.phone_signature)) throw new Error('Untrusted pairing');
+  return { id: t.id, mac: t.mac, phone: t.phone, peerKey: t.mac === device.id ? t.phone_key : t.mac_key, record };
+}
