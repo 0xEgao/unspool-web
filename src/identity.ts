@@ -1,0 +1,111 @@
+import { get, set } from 'idb-keyval';
+import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { loadProtocol } from './protocol';
+
+export { bytesToHex, hexToBytes };
+export const encoder = new TextEncoder();
+export const hash = (value: string | Uint8Array) => bytesToHex(sha256(typeof value === 'string' ? utf8ToBytes(value) : value));
+export const random = (size = 16) => bytesToHex(crypto.getRandomValues(new Uint8Array(size)));
+export const isHex = (value: unknown, size: number): value is string =>
+  typeof value === 'string' && value.length === size * 2 && /^[0-9a-f]+$/.test(value);
+
+export async function api<T>(path: string, body?: object | string, authorization?: string): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (authorization) headers.Authorization = authorization;
+  const request: RequestInit = {
+    method: body === undefined ? 'GET' : 'POST', headers,
+    body: typeof body === 'string' ? body : body === undefined ? undefined : JSON.stringify(body),
+    cache: 'no-store',
+  };
+  for (let attempt = 0; ; attempt++) {
+    const response = await fetch('/v1' + path, request);
+    if (response.ok) return response.status === 204 ? undefined as T : response.json();
+    const problem = await response.json().catch(() => ({}));
+    const retryAfter = Number(response.headers.get('Retry-After'));
+    // The core's rate limiter returns 429 and Retry-After before running an operation.
+    if (response.status === 429 && attempt < 2 && Number.isInteger(retryAfter) && retryAfter > 0 && retryAfter <= 5) {
+      await new Promise(resolve => setTimeout(resolve, retryAfter * 1000));
+      continue;
+    }
+    throw new Error(typeof problem.error === 'string' ? problem.error : `Service request failed (${response.status})`);
+  }
+}
+
+interface SigningDevice {
+  id: string;
+  publicKey: string;
+  privateKey: CryptoKey;
+}
+
+interface Vault {
+  key: CryptoKey;
+  iv: Uint8Array<ArrayBuffer>;
+  data: ArrayBuffer;
+}
+
+type SavedDevice = SigningDevice & { agreement?: { publicKey: string; vault: Vault } };
+export type Device = SigningDevice & { agreementKey: string };
+
+export async function getDevice(): Promise<Device> {
+  return navigator.locks ? navigator.locks.request('unspool-identity', loadDevice) : loadDevice();
+}
+
+async function createSigningDevice(): Promise<SigningDevice> {
+  const core = await loadProtocol();
+  const key = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+  const publicKey = bytesToHex(new Uint8Array(await crypto.subtle.exportKey('raw', key.publicKey)));
+  const id = core.deviceId(publicKey);
+  if (!id) throw new Error('Could not create the browser device key.');
+  return { id, publicKey, privateKey: key.privateKey };
+}
+
+async function loadDevice(): Promise<Device> {
+  const saved: SavedDevice = await get<SavedDevice>('device') ?? await createSigningDevice();
+  const { id, publicKey, privateKey } = saved;
+  if (saved.agreement) return { id, publicKey, privateKey, agreementKey: saved.agreement.publicKey };
+  const core = await loadProtocol();
+  const secret = crypto.getRandomValues(new Uint8Array(32));
+  try {
+    const agreementKey = core.agreementPublicKey(secret);
+    if (!agreementKey) throw new Error('Could not create the file agreement key.');
+    const agreement = { publicKey: agreementKey, vault: await encryptLocal(secret) };
+    await set('device', { id, publicKey, privateKey, agreement });
+    return { id, publicKey, privateKey, agreementKey };
+  } finally { secret.fill(0); }
+}
+
+export async function sign(device: Device, message: string): Promise<string> {
+  return bytesToHex(new Uint8Array(await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' }, device.privateKey, encoder.encode(message),
+  )));
+}
+
+export async function verify(key: string, message: string, signature: unknown): Promise<boolean> {
+  return typeof signature === 'string' && (await loadProtocol()).verifyDevice(key, message, signature);
+}
+
+export async function login(device: Device) {
+  const core = await loadProtocol();
+  const { nonce } = await api<{ nonce: string }>('/auth/challenge', {});
+  const [signature, agreementSignature] = await Promise.all([
+    sign(device, core.loginMessage(location.origin, nonce)),
+    sign(device, core.agreementMessage(device.agreementKey)),
+  ]);
+  const { id } = await api<{ id: string }>('/auth/device', {
+    public_key: device.publicKey, nonce, signature,
+    agreement_key: device.agreementKey, agreement_signature: agreementSignature,
+  });
+  if (id !== device.id) throw new Error('Device authentication mismatch');
+}
+
+async function encryptLocal(secret: Uint8Array): Promise<Vault> {
+  const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plaintext = Uint8Array.from(secret);
+  try {
+    const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plaintext);
+    return { key, iv, data };
+  } finally { plaintext.fill(0); }
+}
