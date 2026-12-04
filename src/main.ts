@@ -1,8 +1,8 @@
 import './style.css';
-import { get, set } from 'idb-keyval';
+import { del, get, set } from 'idb-keyval';
 import {
-  api, getDevice, hash, inspect, isHex, login, random, remember, rootApi, rootPublicKey, rootSecret,
-  sign, usesLegacyPairing, type Device, type Pair, type PairRecord, type Slot,
+  api, getDevice, hasRoot, hash, inspect, isHex, login, random, remember, rootApi, rootPublicKey, rootSecret,
+  sign, storeRoot, usesLegacyPairing, type Device, type Pair, type PairRecord, type Slot,
 } from './identity';
 import { Link } from './connection';
 import { loadProtocol } from './protocol';
@@ -117,6 +117,7 @@ async function boot() {
       await saveBatch(pairChoice, undefined);
       await loadBatch();
     });
+    await setupRecovery(config.google);
     if (incoming.id && incoming.mac && incoming.capability) {
       const url = new URL(location.href);
       url.hash = new URLSearchParams({ pair: incoming.id, mac: incoming.mac, key: incoming.capability }).toString();
@@ -148,7 +149,16 @@ function senderView() {
       <button id="send">Send and verify</button><button id="new-batch" class="secondary" hidden>Start another batch</button>
       <button id="forget" class="secondary">Forget this Mac</button>
       <div id="receipt"></div><div id="receipt-history"></div>
-    </section>`;
+    </section>
+    <details id="identity"><summary>Identity and recovery</summary><p id="npub"></p>
+      <button id="create-backup" class="secondary">Create recovery backup</button>
+      <button id="local-restore" class="secondary">Restore from backup file</button>
+      <button id="google-restore" class="secondary" hidden>Recover with Google</button>
+      <button id="google-unlink" class="secondary" hidden>Remove Google backup</button>
+      <button id="revoke-old" class="secondary">Revoke a previous pairing</button>
+      <button id="delete-account" class="secondary">Delete Unspool identity</button>
+      <div id="recovery-form"></div>
+    </details>`;
 }
 
 function receiverView() {
@@ -442,6 +452,136 @@ async function renderHistory(pair: string) {
     log.append(list);
   }
   view.append(log);
+}
+
+async function setupRecovery(google: boolean) {
+  const showIdentity = async () => {
+    if (!await hasRoot()) return;
+    const secret = await rootSecret(false);
+    try {
+      const [{ npubEncode }, key] = await Promise.all([import('nostr-tools/nip19'), rootPublicKey(secret)]);
+      select('npub').textContent = npubEncode(key);
+    } finally { secret.fill(0); }
+  };
+  const form = select('recovery-form');
+  const mode = params.get('recovery');
+  if (mode) {
+    history.replaceState(null, '', '/?view=send');
+    select<HTMLDetailsElement>('identity').open = true;
+    if (mode === 'linked') status('Encrypted recovery backup linked to Google.');
+    if (mode === 'failed') status('Google recovery was cancelled or no backup was available.');
+    if (mode === 'unlock') {
+      const backup = await api<{ root: string; ciphertext: string }>('/recovery/backup', {});
+      form.innerHTML = '<label for="phrase">Recovery code</label><input id="phrase" type="password" autocomplete="off"><button id="unlock">Unlock identity</button>';
+      bind('unlock', () => restore(backup.ciphertext, input('phrase').value, backup.root));
+    }
+  }
+  await showIdentity();
+  async function restore(ciphertext: string, phrase: string, expected?: string) {
+    if (!/^ncryptsec1[a-z0-9]{152}$/.test(ciphertext)) throw new Error('Select a valid Unspool backup.');
+    const [{ bech32 }, { decrypt }] = await Promise.all([
+      import('@scure/base'), import('nostr-tools/nip49'),
+    ]);
+    const decoded = bech32.decode(ciphertext as `ncryptsec1${string}`, 162);
+    const bytes = bech32.fromWords(decoded.words);
+    if (bytes.length !== 91 || bytes[0] !== 2 || bytes[1] !== 16) throw new Error('Unsupported recovery backup.');
+    let secret: Uint8Array;
+    try { secret = decrypt(ciphertext, phrase.trim()); }
+    catch { throw new Error('The recovery code did not unlock this backup.'); }
+    try {
+      const recovered = await rootPublicKey(secret);
+      if (expected && recovered !== expected) throw new Error('Recovery identity mismatch.');
+      if (await hasRoot()) {
+        const current = await rootSecret(false);
+        try {
+          if (await rootPublicKey(current) !== recovered) throw new Error('Use a separate browser profile to recover a different Unspool identity.');
+        } finally { current.fill(0); }
+      }
+      await rootApi('/auth/account', {}, secret);
+      await storeRoot(secret);
+      form.replaceChildren();
+      await showIdentity();
+      status('Identity restored. Pair with your Mac again.');
+    } finally { secret.fill(0); }
+  }
+  bind('local-restore', async () => {
+    form.innerHTML = '<label for="backup-file">Encrypted backup file</label><input id="backup-file" type="file"><label for="backup-code">Recovery code</label><input id="backup-code" type="password" autocomplete="off"><button id="local-unlock">Unlock backup</button>';
+    bind('local-unlock', async () => {
+      const file = input('backup-file').files?.[0];
+      if (!file || file.size > 180) throw new Error('Select the Unspool encrypted backup file.');
+      await restore((await file.text()).trim(), input('backup-code').value);
+    });
+  });
+  bind('create-backup', async () => {
+    const code = random(24).match(/.{1,8}/g)!.join('-');
+    form.innerHTML = '<p>Save this recovery code separately from your encrypted backup. You need it to unlock your identity.</p><p><code id="recovery-code"></code></p><label for="confirm-code">Re-enter recovery code</label><input id="confirm-code" type="password" autocomplete="off"><div><button id="download-backup">Download encrypted backup</button><button id="google-link" class="secondary">Link Google for recovery</button></div>';
+    select('recovery-code').textContent = code;
+    button('google-link').hidden = !google;
+    const create = async (useGoogle: boolean) => {
+      if (input('confirm-code').value.trim() !== code) throw new Error('Enter the recovery code shown above.');
+      const [{ encrypt }, secret] = await Promise.all([import('nostr-tools/nip49'), rootSecret()]);
+      try {
+        const ciphertext = encrypt(secret, code, 16, 0x02);
+        if (useGoogle) {
+          const { url } = await rootApi<{ url: string }>('/recovery/link', { ciphertext }, secret);
+          location.assign(url);
+        } else {
+          const download = document.createElement('a');
+          download.href = URL.createObjectURL(new Blob([ciphertext], { type: 'text/plain' }));
+          download.download = 'unspool-recovery.ncryptsec';
+          download.click();
+          setTimeout(() => URL.revokeObjectURL(download.href), 1000);
+          await showIdentity();
+        }
+      } finally { secret.fill(0); }
+    };
+    bind('google-link', () => create(true));
+    bind('download-backup', () => create(false));
+  });
+  button('google-restore').hidden = !google;
+  button('google-unlink').hidden = !google;
+  bind('google-restore', async () => { location.assign((await api<{ url: string }>('/recovery/start', {})).url); });
+  bind('google-unlink', async () => {
+    const secret = await rootSecret(false);
+    try { await rootApi('/recovery/unlink', {}, secret); status('Google recovery backup removed.'); }
+    finally { secret.fill(0); }
+  });
+  bind('delete-account', async () => {
+    if (!confirm('Delete this identity, its pairings, and its encrypted Google backup? Archived files stay in Finder.')) return;
+    const secret = await rootSecret(false);
+    try {
+      await rootApi('/auth/delete-account', {}, secret);
+      await del('root');
+      select('npub').textContent = '';
+      await loadPairs();
+      status('Unspool identity deleted.');
+    } finally { secret.fill(0); }
+  });
+  bind('revoke-old', async () => {
+    const secret = await rootSecret(false);
+    try {
+      const records = await rootApi<PairRecord[]>('/pairs/account', {}, secret);
+      form.replaceChildren();
+      if (!records.length) { status('This identity has no active pairings.'); return; }
+      for (const record of records) {
+        const control = document.createElement('button');
+        control.className = 'secondary';
+        control.textContent = 'Revoke Mac · ' + record.mac.slice(0, 6);
+        control.onclick = async () => {
+          if (!confirm('Revoke this pairing? The Mac keeps its archived files.')) return;
+          const current = await rootSecret(false);
+          try {
+            await rootApi('/pairs/revoke-account', { id: record.id }, current);
+            control.remove();
+            await loadPairs();
+            status('Previous pairing revoked.');
+          } catch (error) { status(reason(error)); }
+          finally { current.fill(0); }
+        };
+        form.append(control);
+      }
+    } finally { secret.fill(0); }
+  });
 }
 
 void boot().catch(error => status(reason(error))).finally(() => {
