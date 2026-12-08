@@ -2,7 +2,7 @@
 
 Unspool Web is the browser sender and Mac receiver. It pairs both browsers through Unspool Core and uses a direct WebRTC data channel for files. The Mac saves selected bytes to a user-approved folder, verifies the saved copy with SHA-256, and signs a receipt. For camera originals, export unmodified originals from Photos and select the exports in Files. [Apple export instructions](https://support.apple.com/en-us/111762)
 
-The browser's WebAssembly adapter depends on the `unspool-proto` crate from GitHub. The revision is pinned in `wasm/Cargo.toml` and recorded in `wasm/Cargo.lock`. The adapter uses the shared protocol for v2 pairing, Nostr proofs, and signed WebRTC signaling. Match the core service revision to the dependency when deploying. Pairings created with v1 need a new QR approval. Browser profiles retain their existing identity and add an X25519 agreement key on first use. Archives already written remain accessible in Finder. [Unspool Core](https://github.com/AnythingHQ/unspool-core/tree/8ddbb279576e28ae87e51e6096a5bfffe42fa193)
+The browser's WebAssembly adapter depends on the `unspool-proto` crate from GitHub. The revision is pinned in `wasm/Cargo.toml` and recorded in `wasm/Cargo.lock`. The adapter uses the shared protocol for v2 pairing, Nostr proofs, and signed WebRTC signaling. Pairings created with v1 need a new QR approval. Browser profiles retain their existing identity and add an X25519 agreement key on first use. Archives already written remain accessible in Finder. [Unspool Core](https://github.com/AnythingHQ/unspool-core/tree/7f8bc31ae4b93d5d0370eda10b7f71501e7b8b74)
 
 ## Build and run
 
@@ -28,6 +28,16 @@ npm test
 The browser suite expects the port 4173 preview with the current Rust core and a test database. It exercises real authentication, v2 pairing, signed signaling, receipts, and recovery. It uses an isolated browser filesystem and a deterministic data channel by default. Set `UNSPOOL_NATIVE_ICE=1` for native WebRTC or `UNSPOOL_TEST_ORIGIN` to change the test origin.
 
 ## Deploy
+
+### Render Core and Vercel Web
+
+1. Choose a stable HTTPS origin for the Vercel project. Deploy the `render.yaml` Blueprint from Unspool Core and set `UNSPOOL_ORIGIN` to that exact origin without a trailing slash. The Blueprint creates Core and PostgreSQL and advertises Core's Render URL for signaling. It uses Render's free plans. [Render free plan limits](https://render.com/docs/free)
+2. Import the browser repository in Vercel and set `UNSPOOL_CORE_URL` to the HTTPS origin of the Render web service, without a trailing slash. Use Node 24 and the production origin configured in Core. The `vercel.ts` file sets the build, response policy, and `/v1/*` HTTP rewrite. [Vercel deployment configuration](https://vercel.com/docs/project-configuration/vercel-ts)
+3. Check that `/v1/health` returns 204 through the Vercel origin. In a browser session, confirm `POST /v1/signal-ticket` succeeds on Vercel and the `/v1/signal` WebSocket opens on Render. Pair two devices and send a small file.
+
+The browser keeps its session cookie on the Vercel origin. It uses a separate one-time ticket for the direct WebSocket to Render. Files still use a peer-to-peer data channel.
+
+### Same-origin container
 
 Serve `dist/` over HTTPS and proxy `/v1/` to the Rust service on the same origin. Preserve the `/v1/` path, browser Origin header, and WebSocket upgrades. Serve `.wasm` with `Content-Type: application/wasm`. The page's Content Security Policy needs `script-src 'self' 'wasm-unsafe-eval'` and the signaling WebSocket origin in `connect-src`. The core's built-in static file handler uses a different page policy, so serve the web assets separately. [Content Security Policy](https://www.w3.org/TR/CSP3/#unsafe-eval-usage)
 
