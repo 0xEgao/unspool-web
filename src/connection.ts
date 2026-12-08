@@ -1,4 +1,4 @@
-import { type Device, type Pair, random, sign, verify } from './identity';
+import { api, type Device, isHex, type Pair, random, sign, verify } from './identity';
 import { loadProtocol } from './protocol';
 
 type Description = { v: 1; id: string; pair: string; from: string; to: string; time: number; kind: 'offer' | 'answer'; sdp: string };
@@ -8,6 +8,7 @@ export class Link {
   private timer?: number;
   private retry?: number;
   private stopped = false;
+  private opening = 0;
   private leases = new Map<string, number>();
   private seen = new Map<string, number>();
   private current?: { pair: Pair; pc: RTCPeerConnection; id: string; dispose: (reason: string) => void };
@@ -21,13 +22,26 @@ export class Link {
     private readonly receive: (channel: RTCDataChannel, pair: Pair, ok: () => boolean) => void,
     private readonly onState: (reason?: string) => void,
     private readonly reauthenticate: () => Promise<void>,
+    private readonly signalOrigin?: string | null,
   ) {}
 
   open() {
     this.stopped = false;
-    const url = new URL('/v1/signal', location.href);
-    url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const socket = new WebSocket(url);
+    const opening = ++this.opening;
+    void this.openSocket(opening).catch(error => {
+      if (this.stopped || opening !== this.opening) return;
+      this.fail(error instanceof Error ? error.message : 'Could not open signaling');
+      this.scheduleReconnect();
+    });
+  }
+
+  private async openSocket(opening: number) {
+    const url = new URL('/v1/signal', this.signalOrigin ?? location.origin);
+    const { ticket } = this.signalOrigin ? await api<{ ticket: string }>('/signal-ticket', {}) : { ticket: undefined };
+    if (this.stopped || opening !== this.opening) return;
+    if (this.signalOrigin && !isHex(ticket, 32)) throw new Error('Invalid signaling ticket');
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    const socket = ticket ? new WebSocket(url, ['unspool-signal-v1', 'ticket.' + ticket]) : new WebSocket(url);
     this.socket = socket;
     socket.onopen = () => {
       if (socket !== this.socket) return;
@@ -44,11 +58,17 @@ export class Link {
       this.ready.clear();
       this.leases.clear();
       this.fail('Connection paused because signaling is offline');
-      if (!this.stopped) this.retry = window.setTimeout(async () => {
-        await this.reauthenticate().catch(() => {});
-        if (!this.stopped) this.open();
-      }, 2000);
+      this.scheduleReconnect();
     };
+  }
+
+  private scheduleReconnect() {
+    if (this.stopped) return;
+    clearTimeout(this.retry);
+    this.retry = window.setTimeout(async () => {
+      await this.reauthenticate().catch(() => {});
+      if (!this.stopped) this.open();
+    }, 2000);
   }
 
   close() {

@@ -8,7 +8,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-unspool-proto = { git = "https://github.com/AnythingHQ/unspool-core.git", rev = "8ddbb279576e28ae87e51e6096a5bfffe42fa193" }
+unspool-proto = { git = "https://github.com/AnythingHQ/unspool-core.git", rev = "7f8bc31ae4b93d5d0370eda10b7f71501e7b8b74" }
 wasm-bindgen = "=0.2.129"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

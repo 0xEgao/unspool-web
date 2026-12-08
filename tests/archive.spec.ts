@@ -9,6 +9,8 @@ async function pair(mac: Page, phone: Page) {
   const phoneLogin = phone.waitForRequest(r => r.url().endsWith('/v1/auth/device'), { timeout: 10_000 });
   await mac.goto('/?view=receive');
   await expect(mac.locator('#app')).not.toHaveAttribute('aria-busy', 'true');
+  await expect(mac.getByRole('button', { name: 'Show pairing QR' })).toBeDisabled();
+  await expect(mac.getByText('Choose a writable archive folder to enable the pairing QR.')).toBeVisible();
   await mac.getByRole('button', { name: 'Choose archive folder' }).click();
   await expect(mac.getByRole('status')).toHaveText('Ready to receive');
   const response = mac.waitForResponse(r => r.url().endsWith('/v1/pairs') && r.request().method() === 'POST', { timeout: 10_000 });
@@ -98,6 +100,14 @@ async function inspectArchive(mac: Page) {
     return records;
   });
 }
+
+test('explains the QR requirement when the browser has no archive folder picker', async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(window, 'showDirectoryPicker', { value: undefined }));
+  await page.goto('/?view=receive');
+  await expect(page.getByRole('status')).toContainText('Open this page in desktop Chrome or Brave');
+  await expect(page.getByRole('button', { name: 'Choose archive folder' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Show pairing QR' })).toBeDisabled();
+});
 
 test('pairs once and saves exact bytes, including duplicates and multi-segment media', async ({ browser, baseURL }) => {
   const receiver = await browser.newContext({ baseURL });

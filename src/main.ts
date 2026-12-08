@@ -59,7 +59,12 @@ async function boot() {
   if (!window.isSecureContext || !crypto.subtle || !window.RTCPeerConnection) {
     throw new Error('Open Unspool over HTTPS in Safari on iPhone or Chrome on Mac.');
   }
-  const config = await api<{ stun: string | null; google: boolean }>('/config');
+  if (role === 'receive' && (!window.showDirectoryPicker || !navigator.locks)) {
+    button('folder').disabled = true;
+    status('Open this page in desktop Chrome or Brave to choose an archive folder and show the pairing QR.');
+    return;
+  }
+  const config = await api<{ stun: string | null; google: boolean; signal_origin?: string | null }>('/config');
   device = await getDevice();
   await claimActiveTab();
   await login(device);
@@ -74,6 +79,7 @@ async function boot() {
       updateControls();
     },
     () => login(device),
+    config.signal_origin,
   );
   await loadPairs();
   link.open();
@@ -83,11 +89,19 @@ async function boot() {
       await startReceiver().catch(error => status(reason(error)));
     }
     bind('folder', async () => {
-      if (!window.showDirectoryPicker || !navigator.locks) throw new Error('Use a recent version of Chrome to receive into a Mac folder.');
       const existing = directory;
-      const chosen = existing && await existing.queryPermission({ mode: 'readwrite' }) === 'prompt'
-        ? (await existing.requestPermission({ mode: 'readwrite' }) === 'granted' ? existing : undefined)
-        : await window.showDirectoryPicker({ id: 'unspool-archive', mode: 'readwrite' });
+      let chosen: FileSystemDirectoryHandle | undefined;
+      try {
+        chosen = existing && await existing.queryPermission({ mode: 'readwrite' }) === 'prompt'
+          ? (await existing.requestPermission({ mode: 'readwrite' }) === 'granted' ? existing : undefined)
+          : await window.showDirectoryPicker({ id: 'unspool-archive', mode: 'readwrite' });
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') {
+          status('Choose an archive folder to continue pairing.');
+          return;
+        }
+        throw error;
+      }
       if (!chosen) throw new Error('Choose an archive folder and allow write access.');
       directory = chosen;
       await set('directory', directory);
@@ -174,7 +188,9 @@ function receiverView() {
     </section>
     <section class="panel">
       <h2>Pair an iPhone</h2><p>Scan the QR with your iPhone Camera and compare the code on both screens.</p>
-      <button id="qr-button" disabled>Show pairing QR</button><div id="qr"></div><div id="pair-approval"></div>
+      <p id="qr-folder-help">Choose a writable archive folder to enable the pairing QR.</p>
+      ${['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) ? '<p>This Mac-only preview makes a localhost QR. For an iPhone, open Unspool at the same HTTPS address on both devices.</p>' : ''}
+      <button id="qr-button" disabled aria-describedby="qr-folder-help">Show pairing QR</button><div id="qr"></div><div id="pair-approval"></div>
       <p id="paired-count"></p>
     </section>`;
 }
@@ -384,6 +400,7 @@ function updateControls() {
   if (!link) return;
   if (role === 'receive') {
     button('qr-button').disabled = !releaseLock;
+    select('qr-folder-help').hidden = Boolean(releaseLock);
     button('stop').hidden = !releaseLock;
     button('folder').disabled = Boolean(releaseLock);
     button('folder').textContent = directory ? 'Allow archive folder access' : 'Choose archive folder';

@@ -619,7 +619,7 @@ dependencies = [
 [[package]]
 name = "unspool-proto"
 version = "0.1.0"
-source = "git+https://github.com/AnythingHQ/unspool-core.git?rev=8ddbb279576e28ae87e51e6096a5bfffe42fa193#8ddbb279576e28ae87e51e6096a5bfffe42fa193"
+source = "git+https://github.com/AnythingHQ/unspool-core.git?rev=7f8bc31ae4b93d5d0370eda10b7f71501e7b8b74#7f8bc31ae4b93d5d0370eda10b7f71501e7b8b74"
 dependencies = [
  "base64",
  "chacha20poly1305",
