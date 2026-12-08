@@ -9,5 +9,5 @@
     "skipLibCheck": true,
     "types": ["vite/client", "wicg-file-system-access", "node"]
   },
-  "include": ["src", "vite.config.ts", "vercel.ts", "playwright.config.ts", "tests"]
+  "include": ["src", "vite.config.ts", "playwright.config.ts", "tests"]
 }

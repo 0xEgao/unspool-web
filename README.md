@@ -32,7 +32,7 @@ The browser suite expects the port 4173 preview with the current Rust core and a
 ### Render Core and Vercel Web
 
 1. Choose a stable HTTPS origin for the Vercel project. Deploy the `render.yaml` Blueprint from Unspool Core and set `UNSPOOL_ORIGIN` to that exact origin without a trailing slash. The Blueprint creates Core and PostgreSQL and advertises Core's Render URL for signaling. It uses Render's free plans. [Render free plan limits](https://render.com/docs/free)
-2. Import the browser repository in Vercel and set `UNSPOOL_CORE_URL` to the HTTPS origin of the Render web service, without a trailing slash. Use Node 24 and the production origin configured in Core. The `vercel.ts` file sets the build, response policy, and `/v1/*` HTTP rewrite. [Vercel deployment configuration](https://vercel.com/docs/project-configuration/vercel-ts)
+2. Import the browser repository in Vercel. Use Node 24 and the production origin configured in Core. `vercel.json` sets the build command, `/v1/*` HTTP rewrite, and Content Security Policy for `unspool-core.onrender.com`. If deploying a different Core service, update the host in both the rewrite destination and `connect-src`. [Vercel deployment configuration](https://vercel.com/docs/project-configuration/vercel-json)
 3. Check that `/v1/health` returns 204 through the Vercel origin. In a browser session, confirm `POST /v1/signal-ticket` succeeds on Vercel and the `/v1/signal` WebSocket opens on Render. Pair two devices and send a small file.
 
 The browser keeps its session cookie on the Vercel origin. It uses a separate one-time ticket for the direct WebSocket to Render. Files still use a peer-to-peer data channel.
